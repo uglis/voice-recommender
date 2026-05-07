@@ -1,0 +1,196 @@
+╔════════════════════════════════════════════════════════════════════════╗
+║VOICE-DRIVEN MUSIC RECOMMENDER                                          ║
+║System Architecture                                                     ║
+╚════════════════════════════════════════════════════════════════════════╝
+
+
+                     ┌───────────────────────────┐
+                     │                           │
+                     │🎤  User Input             │
+                     │"推荐5首跑步的歌"          │
+                     │                           │
+                     └───────────────────────────┘
+                                    
+                     ┌───────────────────────────┐
+                     │                           │
+                     │ASR  Speech → Text         │
+                     │                           │
+                     └─────────────┬─────────────┘
+                                    Whisper (tiny/medium) + Mock mode
+                                    "推荐5首适合跑步的歌"
+                     ┌───────────────────────────┐
+                     │                           │
+                     │NLU  Text → Slots          │
+                     │                           │
+                     └─────────────┬─────────────┘
+                                    Rule Engine (<0.1ms)  /  TF-IDF + LR
+                                    { scene: "running", mood: null,
+                                      genre: null,   num: 5 }
+                     ┌───────────────────────────┐
+                     │                           │
+                     │Recall  5000 → 200         │
+                     │                           │
+                     │                           │
+                     └─────────────┬─────────────┘
+                                    Tag Match  /  FAISS ANN (cosine via IP)
+                                    64-dim shared embedding space
+                                    
+                                    200 candidates
+                     ┌───────────────────────────┐
+                     │                           │
+                     │Ranking  200 → Top-K       │
+                     │                           │
+                     │                           │
+                     └─────────────┬─────────────┘
+                                    LR (liblinear)  /  FM (pure NumPy SGD)
+                                    66-dim feature vector
+                                    
+                                    Top-10 songs
+                     ┌───────────────────────────┐
+                     │                           │
+                     │🎵 Results + Spotify 🔊    │
+                     │                           │
+                     │                           │
+                     │                           │
+                     └───────────────────────────┘
+
+
+╔════════════════════════════════════════════════════════════════════════╗
+║DATA FLOW DETAIL                                                        ║
+╚════════════════════════════════════════════════════════════════════════╝
+
+
+┌─ FEATURE ENGINEERING (66 dims) ────────────────────────────────────────┐
+│                                                                        │
+│ User (26d)             Item (35d)           Cross (3d)    Num (2d)     │
+│ ┌─────────────────┐   ┌──────────────────┐  ┌──────────┐  ┌────┐       │
+│ │ scene  onehot(8) │   │ genre  onehot(10) │  │scene match│  │pop │    │
+│ │ mood   onehot(8) │   │ mood   onehot(8)  │  │mood match │  │dur │    │
+│ │ genre onehot(10) │   │ tempo  onehot(3)  │  │genre match│  └────┘    │
+│ └─────────────────┘   │ scene  onehot(8)  │  └──────────┘              │
+│                       │ age    onehot(6)  │                            │
+│                       └──────────────────┘                             │
+│                                                                        │
+└────────────────────────────────────────────────────────────────────────┘
+
+┌─ VECTOR RECALL — Query Embedding ──────────────────────────────────────┐
+│                                                                        │
+│ NLU Slots                      12-d Audio Profile      64-d Embedding  │
+│ ┌──────────────┐              ┌──────────────────┐    ┌──────────────┐ │
+│ │ "跑步"       │              │ energy:     0.9  │    │  0.12, -0.34 │ │
+│ │ scene =      │─scene→feat──▶│ tempo:      160  │───▶│  0.67,  0.21 │ │
+│ │ running      │   lookup     │ acoustic: 0.05   │    │ -0.45,  0.89 │ │
+│ └──────────────┘              │ valence:   0.6   │    │  ...  (64d)  │ │
+│                               └──────────────────┘    └──────┬───────┘ │
+│                                                              │         │
+│                  Same Projection Matrix (seed=42)            │         │
+│                                                              │         │
+│ Spotify Audio                 12-d Audio Features   ┌───────▼──────┐   │
+│ ┌──────────────┐             ┌──────────────────┐   │    FAISS      │  │
+│ │ danceability │             │ 0.75, 0.90, ...  │   │ IndexFlatIP   │  │
+│ │ energy       │────────────▶│ 12 real features  │──▶│ 5000 songs    │ │
+│ │ tempo        │             │ normalized        │   │cosine→inner   │ │
+│ │ ... (12dims) │             └──────────────────┘   └───────────────┘  │
+│ └──────────────┘                                                       │
+│                                                                        │
+└────────────────────────────────────────────────────────────────────────┘
+
+┌─ FM — Factorization Machines ──────────────────────────────────────────┐
+│                                                                        │
+│ y = w0  +  Σ wi·xi  +  ½ Σ_f [ (Σ vi,f·xi)² - Σ vi,f²·xi² ]            │
+│     ──     ────────     ───────────────────────────────────            │
+│    bias    linear term           2nd-order interactions                │
+│                                                                        │
+│ Complexity:  O(kn²) → O(kn)   via the math identity above              │
+│ V ∈ R^(66×16):  66 features, each with a 16-dim latent vector          │
+│ Trained with pure NumPy SGD  (50 epochs, lr=0.005)                     │
+│                                                                        │
+└────────────────────────────────────────────────────────────────────────┘
+
+
+╔════════════════════════════════════════════════════════════════════════╗
+║CONFIGURATION SWITCHES                                                  ║
+╚════════════════════════════════════════════════════════════════════════╝
+
+
+  ASR_MODEL     = "medium"     # tiny / base / small / medium
+  NLU_MODE      = "rule"       # rule / tfidf
+  RECALL_MODE   = "vec"        # tag  / vec
+  RANKING_MODE  = "lr"         # lr   / fm
+  EMBEDDING_DIM = 64           # 32 / 64 / 128 / 256
+
+╔════════════════════════════════════════════════════════════════════════╗
+║PERFORMANCE BENCHMARK                                                   ║
+╚════════════════════════════════════════════════════════════════════════╝
+
+
+┌────────────────────────────────────┬───────────────────────────────────┐
+│   Latency Breakdown                │       QPS Stress Test             │
+│┌────────┬────────┬────────┐        │┌─────────┬───────┬─────────┐      │
+││Stage   │ Mean   │  P99   │        ││Workers  │ QPS   │ Latency │      │
+│├────────┼────────┼────────┤        │├─────────┼───────┼─────────┤      │
+││NLU     │ 0.0ms  │ 0.1ms  │        ││    1    │  68   │ 14.7ms │       │
+││Recall  │ 0.7ms  │ 2.2ms  │        ││    5    │ 170   │ 16.5ms │       │
+││Rank    │ 4.2ms  │ 4.4ms  │        ││   10    │ 215   │ 18.8ms │       │
+││Total   │~5.0ms  │   —    │        ││   20    │ 225   │ 20.1ms │       │
+│└────────┴────────┴────────┘        │└─────────┴───────┴─────────┘      │
+│                                    │                                   │
+│ Embedding Dim Comparison           │     Model Comparison              │
+│┌──────┬────────┬──────────┐        │┌───────┬────────┬──────────┐      │
+││Dim   │Search  │Index Size│        ││Model  │Train   │Inference │      │
+│├──────┼────────┼──────────┤        │├───────┼────────┼──────────┤      │
+││ 32   │0.02ms  │  0.6 MB  │        ││ LR    │  7ms   │  3.5ms  │       │
+││ 64   │0.03ms  │  1.2 MB  │        ││ FM    │185ms   │  3.5ms  │       │
+││128   │0.06ms  │  2.4 MB  │        │└───────┴────────┴──────────┘      │
+││256   │0.09ms  │  4.9 MB  │        │                                   │
+│└──────┴────────┴──────────┘        │  Recall: Tag vs Vector            │
+│                                    │┌──────┬─────────┬──────────┐      │
+│                                    ││Mode  │Latency  │Candidates│      │
+│                                    │├──────┼─────────┼──────────┤      │
+│                                    ││Tag   │~1.0ms   │   200    │      │
+│                                    ││Vec   │~5.0ms   │   200    │      │
+│                                    │└──────┴─────────┴──────────┘      │
+└────────────────────────────────────┴───────────────────────────────────┘
+
+
+╔════════════════════════════════════════════════════════════════════════╗
+║PROJECT STRUCTURE                                                       ║
+╚════════════════════════════════════════════════════════════════════════╝
+
+
+  src/
+  ├── config.py               Global config (strategy switches)
+  ├── asr/
+  │   └── recognizer.py       Whisper ASR + mock mode
+  ├── nlu/
+  │   └── parser.py           Rule engine + TF-IDF classifier
+  ├── recall/
+  │   └── retriever.py        Tag recall + FAISS vector recall
+  ├── ranking/
+  │   └── ranker.py           LR baseline + FM (NumPy SGD)
+  ├── pipeline/
+  │   └── engine.py           Main flow + latency tracking
+  ├── utils/
+  │   ├── demo.py             Interactive demo (voice/text)
+  │   ├── fetch_real_data.py  Spotify dataset download
+  │   ├── benchmark.py        Performance benchmark suite
+  │   └── generate_data.py    Synthetic data generator
+  └── data/
+      ├── music_db/           Music library CSV
+      ├── audio/              User recordings
+      └── query_samples.json  NLU labeled samples
+
+╔════════════════════════════════════════════════════════════════════════╗
+║TECH STACK                                                              ║
+╚════════════════════════════════════════════════════════════════════════╝
+
+
+  ┌──────────────┬──────────────────────────────────────┐
+  │ ASR          │ OpenAI Whisper                       │
+  │ NLU          │ jieba + scikit-learn (TF-IDF, LR)    │
+  │ Recall       │ FAISS (IndexFlatIP) + NumPy + pandas │
+  │ Ranking      │ scikit-learn (LR) + NumPy SGD (FM)   │
+  │ Data         │ TidyTuesday Spotify (~5000 tracks)   │
+  │ Benchmark    │ ThreadPoolExecutor, 5-dim analysis   │
+  │ Demo         │ sounddevice + soundfile              │
+  └──────────────┴──────────────────────────────────────┘

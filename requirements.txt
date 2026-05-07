@@ -1,0 +1,26 @@
+# ASR
+openai-whisper
+
+# NLU
+jieba
+scikit-learn
+
+# Recall & Ranking
+numpy
+pandas
+faiss-cpu
+scipy
+
+# Deep learning (optional, for DSSM / FM)
+torch
+
+# Spotify data
+spotipy
+
+# API & pipeline
+fastapi
+uvicorn
+
+# Evaluation & experiments
+matplotlib
+tqdm
